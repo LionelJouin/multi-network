@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -42,7 +43,7 @@ const (
 )
 
 type reconciler interface {
-	Reconcile(ctx context.Context, podNetworkKindName string) error
+	Reconcile(ctx context.Context, podNetworkKindName string) (time.Duration, error)
 }
 
 // PodNetworkKindController manages the reconciliation of PodNetworkKind resources.
@@ -64,6 +65,7 @@ func NewPodNetworkKindController(
 	customResourceDefinitionInformer v1apiextensionsinformers.CustomResourceDefinitionInformer,
 	networkKindClient v1alpha1client.PodNetworkKindInterface,
 	client clientset.Interface,
+	metadataClient metadata.Interface,
 ) (*PodNetworkKindController, error) {
 
 	nkc := &PodNetworkKindController{
@@ -93,6 +95,7 @@ func NewPodNetworkKindController(
 		nkc.podNetworkKindLister,
 		networkKindClient,
 		client,
+		metadataClient,
 	)
 
 	if _, err := podNetworkKindInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -225,9 +228,12 @@ func (pnkc *PodNetworkKindController) processNextWorkItem(ctx context.Context) b
 	}
 	defer pnkc.podNetworkKindQueue.Done(key)
 
-	err := pnkc.podNetworkKindReconciler.Reconcile(ctx, key)
+	requeueAfter, err := pnkc.podNetworkKindReconciler.Reconcile(ctx, key)
 	if err == nil {
 		pnkc.podNetworkKindQueue.Forget(key)
+		if requeueAfter > 0 {
+			pnkc.podNetworkKindQueue.AddAfter(key, requeueAfter)
+		}
 		return true
 	}
 

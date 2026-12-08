@@ -31,12 +31,20 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	metadatafake "k8s.io/client-go/metadata/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/multi-network-api/apis/v1alpha1"
 	podNetworkKindFake "sigs.k8s.io/multi-network-api/pkg/client/clientset/versioned/fake"
 	podNetworkKindInformers "sigs.k8s.io/multi-network-api/pkg/client/informers/externalversions"
 )
+
+// newFakeMetadataClient returns a fake metadata client serving the provided objects.
+func newFakeMetadataClient(objects ...runtime.Object) *metadatafake.FakeMetadataClient {
+	scheme := metadatafake.NewTestScheme()
+	_ = metav1.AddMetaToScheme(scheme)
+	return metadatafake.NewSimpleMetadataClient(scheme, objects...)
+}
 
 func newReconciler(
 	ctx context.Context,
@@ -67,6 +75,7 @@ func newReconciler(
 		networkKindInformerFactory.Multinetwork().V1alpha1().PodNetworkKinds().Lister(),
 		fakeMultiNetworkClient.MultinetworkV1alpha1().PodNetworkKinds(),
 		fakeKubeClient,
+		newFakeMetadataClient(),
 	)
 
 	networkKindInformerFactory.Start(ctx.Done())
@@ -80,11 +89,35 @@ func newReconciler(
 func TestPodNetworkKindReconciler_Reconcile(t *testing.T) {
 	podNetworkKindObj := func() *v1alpha1.PodNetworkKind {
 		return &v1alpha1.PodNetworkKind{
-			ObjectMeta: metav1.ObjectMeta{Name: "example-com-mynetwork"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "example-com-mynetwork",
+				Finalizers: []string{PodNetworkKindFinalizer},
+			},
 			Spec: v1alpha1.PodNetworkKindSpec{
 				ImplementationType: metav1.GroupKind{Group: "example.com", Kind: "MyNetwork"},
 			},
 		}
+	}
+
+	deletingPodNetworkKindObj := func() *v1alpha1.PodNetworkKind {
+		nk := podNetworkKindObj()
+		nk.DeletionTimestamp = &metav1.Time{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+		return nk
+	}
+
+	podNetworkObj := func() *metav1.PartialObjectMetadata {
+		return &metav1.PartialObjectMetadata{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "example.com/v1", Kind: "MyNetwork"},
+			ObjectMeta: metav1.ObjectMeta{Name: "my-network", Namespace: "default"},
+		}
+	}
+
+	compliantCondition := func() []metav1.Condition {
+		return []metav1.Condition{{
+			Type:   v1alpha1.PodNetworkKindConditionImplementationTypeReady,
+			Status: metav1.ConditionTrue,
+			Reason: v1alpha1.PodNetworkKindReasonCompliant,
+		}}
 	}
 
 	readyCRD := func() *apiextensionsv1.CustomResourceDefinition {
@@ -96,6 +129,9 @@ func TestPodNetworkKindReconciler_Reconcile(t *testing.T) {
 					Kind:       "MyNetwork",
 					Plural:     "mynetworks",
 					Categories: v1alpha1.Categories,
+				},
+				Versions: []apiextensionsv1.CustomResourceDefinitionVersion{
+					{Name: "v1", Served: true, Storage: true},
 				},
 			},
 			Status: apiextensionsv1.CustomResourceDefinitionStatus{
@@ -116,6 +152,7 @@ func TestPodNetworkKindReconciler_Reconcile(t *testing.T) {
 		customReconcilerSetup        func(*PodNetworkKindReconciler)
 		podNetworkKindName           string
 		wantErr                      bool
+		expectedRequeueAfter         time.Duration
 		expectedPodNetworkKind       *v1alpha1.PodNetworkKind
 	}{
 		{
@@ -141,7 +178,10 @@ func TestPodNetworkKindReconciler_Reconcile(t *testing.T) {
 			name: "native resource type found and compliant",
 			initialPodNetworkKindObjects: []runtime.Object{
 				&v1alpha1.PodNetworkKind{
-					ObjectMeta: metav1.ObjectMeta{Name: "native-net"},
+					ObjectMeta: metav1.ObjectMeta{
+						Name:       "native-net",
+						Finalizers: []string{PodNetworkKindFinalizer},
+					},
 					Spec: v1alpha1.PodNetworkKindSpec{
 						ImplementationType: metav1.GroupKind{Group: "", Kind: "Pod"},
 					},
@@ -163,7 +203,10 @@ func TestPodNetworkKindReconciler_Reconcile(t *testing.T) {
 			podNetworkKindName: "native-net",
 			expectedPodNetworkKind: func() *v1alpha1.PodNetworkKind {
 				nk := &v1alpha1.PodNetworkKind{
-					ObjectMeta: metav1.ObjectMeta{Name: "native-net"},
+					ObjectMeta: metav1.ObjectMeta{
+						Name:       "native-net",
+						Finalizers: []string{PodNetworkKindFinalizer},
+					},
 					Spec: v1alpha1.PodNetworkKindSpec{
 						ImplementationType: metav1.GroupKind{Group: "", Kind: "Pod"},
 					},
@@ -361,6 +404,181 @@ func TestPodNetworkKindReconciler_Reconcile(t *testing.T) {
 			podNetworkKindName: "example-com-mynetwork",
 			wantErr:            true,
 		},
+		{
+			name: "finalizer added while preserving existing finalizers",
+			initialPodNetworkKindObjects: []runtime.Object{func() *v1alpha1.PodNetworkKind {
+				nk := podNetworkKindObj()
+				nk.Finalizers = []string{"example.com/other"}
+				return nk
+			}()},
+			initialCRDObjects:  []runtime.Object{readyCRD()},
+			podNetworkKindName: "example-com-mynetwork",
+			expectedPodNetworkKind: func() *v1alpha1.PodNetworkKind {
+				nk := podNetworkKindObj()
+				nk.Finalizers = []string{"example.com/other", PodNetworkKindFinalizer}
+				return nk
+			}(),
+		},
+		{
+			name: "failed to add finalizer",
+			initialPodNetworkKindObjects: []runtime.Object{func() *v1alpha1.PodNetworkKind {
+				nk := podNetworkKindObj()
+				nk.Finalizers = nil
+				return nk
+			}()},
+			initialCRDObjects: []runtime.Object{readyCRD()},
+			fakeMultiNetworkClientSetup: func(fakeMultiNetworkClient *podNetworkKindFake.Clientset) {
+				fakeMultiNetworkClient.PrependReactor("update", "podnetworkkinds", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, fmt.Errorf("update failed")
+				})
+			},
+			podNetworkKindName: "example-com-mynetwork",
+			wantErr:            true,
+		},
+		{
+			name:                         "deletion completes when no pod network exists",
+			initialPodNetworkKindObjects: []runtime.Object{deletingPodNetworkKindObj()},
+			initialCRDObjects:            []runtime.Object{readyCRD()},
+			podNetworkKindName:           "example-com-mynetwork",
+			expectedPodNetworkKind: func() *v1alpha1.PodNetworkKind {
+				nk := deletingPodNetworkKindObj()
+				nk.Finalizers = nil
+				return nk
+			}(),
+		},
+		{
+			name: "deletion preserves other finalizers when no pod network exists",
+			initialPodNetworkKindObjects: []runtime.Object{func() *v1alpha1.PodNetworkKind {
+				nk := deletingPodNetworkKindObj()
+				nk.Finalizers = []string{"example.com/other", PodNetworkKindFinalizer}
+				return nk
+			}()},
+			initialCRDObjects:  []runtime.Object{readyCRD()},
+			podNetworkKindName: "example-com-mynetwork",
+			expectedPodNetworkKind: func() *v1alpha1.PodNetworkKind {
+				nk := deletingPodNetworkKindObj()
+				nk.Finalizers = []string{"example.com/other"}
+				return nk
+			}(),
+		},
+		{
+			name:                         "deletion completes when resource type does not exist",
+			initialPodNetworkKindObjects: []runtime.Object{deletingPodNetworkKindObj()},
+			customReconcilerSetup: func(nkr *PodNetworkKindReconciler) {
+				// Objects cannot be served without their resource type, they must not be looked up.
+				nkr.metadataClient = newFakeMetadataClient(podNetworkObj())
+			},
+			podNetworkKindName: "example-com-mynetwork",
+			expectedPodNetworkKind: func() *v1alpha1.PodNetworkKind {
+				nk := deletingPodNetworkKindObj()
+				nk.Finalizers = nil
+				return nk
+			}(),
+		},
+		{
+			name:                         "deletion blocked while a pod network exists",
+			initialPodNetworkKindObjects: []runtime.Object{deletingPodNetworkKindObj()},
+			initialCRDObjects:            []runtime.Object{readyCRD()},
+			customReconcilerSetup: func(nkr *PodNetworkKindReconciler) {
+				nkr.metadataClient = newFakeMetadataClient(podNetworkObj())
+			},
+			podNetworkKindName:   "example-com-mynetwork",
+			expectedRequeueAfter: podNetworkCheckInterval,
+			expectedPodNetworkKind: func() *v1alpha1.PodNetworkKind {
+				nk := deletingPodNetworkKindObj()
+				nk.Status.Conditions = compliantCondition()
+				return nk
+			}(),
+		},
+		{
+			name: "deletion blocked while a native pod network exists",
+			initialPodNetworkKindObjects: []runtime.Object{func() *v1alpha1.PodNetworkKind {
+				nk := deletingPodNetworkKindObj()
+				nk.Spec.ImplementationType = metav1.GroupKind{Group: "", Kind: "Pod"}
+				return nk
+			}()},
+			fakeKubeClientSetup: func(fakeKubeClient *fake.Clientset) {
+				fakeKubeClient.Resources = []*metav1.APIResourceList{{
+					GroupVersion: "v1",
+					APIResources: []metav1.APIResource{
+						{Name: "pods/status", Kind: "Pod"},
+						{Name: "pods", Kind: "Pod"},
+					},
+				}}
+			},
+			customReconcilerSetup: func(nkr *PodNetworkKindReconciler) {
+				nkr.metadataClient = newFakeMetadataClient(&metav1.PartialObjectMetadata{
+					TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+					ObjectMeta: metav1.ObjectMeta{Name: "my-pod", Namespace: "default"},
+				})
+			},
+			podNetworkKindName:   "example-com-mynetwork",
+			expectedRequeueAfter: podNetworkCheckInterval,
+			expectedPodNetworkKind: func() *v1alpha1.PodNetworkKind {
+				nk := deletingPodNetworkKindObj()
+				nk.Spec.ImplementationType = metav1.GroupKind{Group: "", Kind: "Pod"}
+				nk.Status.Conditions = compliantCondition()
+				return nk
+			}(),
+		},
+		{
+			name:                         "deletion blocked when listing pod networks fails",
+			initialPodNetworkKindObjects: []runtime.Object{deletingPodNetworkKindObj()},
+			initialCRDObjects:            []runtime.Object{readyCRD()},
+			customReconcilerSetup: func(nkr *PodNetworkKindReconciler) {
+				fakeMetadataClient := newFakeMetadataClient()
+				fakeMetadataClient.PrependReactor("list", "mynetworks", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, fmt.Errorf("list forbidden")
+				})
+				nkr.metadataClient = fakeMetadataClient
+			},
+			podNetworkKindName:     "example-com-mynetwork",
+			wantErr:                true,
+			expectedPodNetworkKind: deletingPodNetworkKindObj(),
+		},
+		{
+			name:                         "deletion blocked when resource type has no served version",
+			initialPodNetworkKindObjects: []runtime.Object{deletingPodNetworkKindObj()},
+			initialCRDObjects: []runtime.Object{func() *apiextensionsv1.CustomResourceDefinition {
+				crd := readyCRD()
+				crd.Spec.Versions[0].Served = false
+				return crd
+			}()},
+			podNetworkKindName:     "example-com-mynetwork",
+			wantErr:                true,
+			expectedPodNetworkKind: deletingPodNetworkKindObj(),
+		},
+		{
+			name:                         "failed to remove finalizer",
+			initialPodNetworkKindObjects: []runtime.Object{deletingPodNetworkKindObj()},
+			initialCRDObjects:            []runtime.Object{readyCRD()},
+			fakeMultiNetworkClientSetup: func(fakeMultiNetworkClient *podNetworkKindFake.Clientset) {
+				fakeMultiNetworkClient.PrependReactor("update", "podnetworkkinds", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, fmt.Errorf("update failed")
+				})
+			},
+			podNetworkKindName: "example-com-mynetwork",
+			wantErr:            true,
+		},
+		{
+			name: "deleting PodNetworkKind without the finalizer is left untouched",
+			initialPodNetworkKindObjects: []runtime.Object{func() *v1alpha1.PodNetworkKind {
+				nk := deletingPodNetworkKindObj()
+				nk.Finalizers = []string{"example.com/other"}
+				return nk
+			}()},
+			initialCRDObjects: []runtime.Object{readyCRD()},
+			customReconcilerSetup: func(nkr *PodNetworkKindReconciler) {
+				nkr.metadataClient = newFakeMetadataClient(podNetworkObj())
+			},
+			podNetworkKindName: "example-com-mynetwork",
+			expectedPodNetworkKind: func() *v1alpha1.PodNetworkKind {
+				nk := deletingPodNetworkKindObj()
+				nk.Finalizers = []string{"example.com/other"}
+				nk.Status.Conditions = compliantCondition()
+				return nk
+			}(),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -378,9 +596,12 @@ func TestPodNetworkKindReconciler_Reconcile(t *testing.T) {
 				tt.customReconcilerSetup(nkr)
 			}
 
-			err := nkr.Reconcile(ctx, tt.podNetworkKindName)
+			requeueAfter, err := nkr.Reconcile(ctx, tt.podNetworkKindName)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Reconcile() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if requeueAfter != tt.expectedRequeueAfter {
+				t.Errorf("Reconcile() requeueAfter = %v, want %v", requeueAfter, tt.expectedRequeueAfter)
 			}
 
 			if tt.expectedPodNetworkKind != nil {
@@ -390,6 +611,7 @@ func TestPodNetworkKindReconciler_Reconcile(t *testing.T) {
 				}
 				if diff := cmp.Diff(tt.expectedPodNetworkKind, nk,
 					cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
+					cmpopts.EquateEmpty(),
 				); diff != "" {
 					t.Errorf("PodNetworkKind mismatch (-want +got):\n%s", diff)
 				}
@@ -413,6 +635,7 @@ func TestNewPodNetworkKindReconciler(t *testing.T) {
 			podNetworkKindInformerFactory.Multinetwork().V1alpha1().PodNetworkKinds().Lister(),
 			fakeMultiNetworkClient.MultinetworkV1alpha1().PodNetworkKinds(),
 			fakeKubeClient,
+			newFakeMetadataClient(),
 		)
 		if reconciler == nil {
 			t.Fatal("expected reconciler to be non-nil")

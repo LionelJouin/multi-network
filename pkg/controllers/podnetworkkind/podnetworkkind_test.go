@@ -46,13 +46,14 @@ type fakeReconciler struct {
 	mu                  sync.Mutex
 	podNetworkKindNames []string
 	reconcileErr        error
+	requeueAfter        time.Duration
 }
 
-func (f *fakeReconciler) Reconcile(_ context.Context, podNetworkKindName string) error {
+func (f *fakeReconciler) Reconcile(_ context.Context, podNetworkKindName string) (time.Duration, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.podNetworkKindNames = append(f.podNetworkKindNames, podNetworkKindName)
-	return f.reconcileErr
+	return f.requeueAfter, f.reconcileErr
 }
 
 func (f *fakeReconciler) setReconcileErr(err error) {
@@ -87,6 +88,7 @@ func newController(
 		apiextensionsInformerFactory.Apiextensions().V1().CustomResourceDefinitions(),
 		fakeMultiNetworkClient.MultinetworkV1alpha1().PodNetworkKinds(),
 		fakeKubeClient,
+		newFakeMetadataClient(),
 	)
 	if err != nil {
 		t.Fatal("NewPodNetworkKindController failed:", err)
@@ -522,6 +524,7 @@ func TestNewPodNetworkKindController(t *testing.T) {
 			apiextensionsInformerFactory.Apiextensions().V1().CustomResourceDefinitions(),
 			fakeMultiNetworkClient.MultinetworkV1alpha1().PodNetworkKinds(),
 			fakeKubeClient,
+			newFakeMetadataClient(),
 		)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -560,6 +563,7 @@ func TestNewPodNetworkKindController(t *testing.T) {
 			crdInformer,
 			fakeMultiNetworkClient.MultinetworkV1alpha1().PodNetworkKinds(),
 			fakeKubeClient,
+			newFakeMetadataClient(),
 		)
 		if err == nil {
 			t.Fatal("expected error, got nil")
@@ -592,6 +596,7 @@ func TestNewPodNetworkKindController(t *testing.T) {
 			apiextensionsInformerFactory.Apiextensions().V1().CustomResourceDefinitions(),
 			fakeMultiNetworkClient.MultinetworkV1alpha1().PodNetworkKinds(),
 			fakeKubeClient,
+			newFakeMetadataClient(),
 		)
 		if err == nil {
 			t.Fatal("expected error, got nil")
@@ -697,6 +702,30 @@ func TestProcessNextWorkItem(t *testing.T) {
 		}
 		if controller.podNetworkKindQueue.Len() != 0 {
 			t.Errorf("expected queue to be empty, got length %d", controller.podNetworkKindQueue.Len())
+		}
+	})
+
+	t.Run("reconcile requests a requeue", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		_, _, _, controller, fr := newController(ctx, t, nil, nil)
+		fr.requeueAfter = time.Millisecond
+
+		controller.podNetworkKindQueue.Add("requeue-pnk")
+
+		if result := controller.processNextWorkItem(ctx); result != true {
+			t.Errorf("expected true, got %v", result)
+		}
+
+		if controller.podNetworkKindQueue.NumRequeues("requeue-pnk") != 0 {
+			t.Errorf("expected NumRequeues to be 0 after Forget, got %d", controller.podNetworkKindQueue.NumRequeues("requeue-pnk"))
+		}
+
+		if err := wait.PollUntilContextTimeout(ctx, time.Millisecond, 2*time.Second, true, func(context.Context) (bool, error) {
+			return controller.podNetworkKindQueue.Len() == 1, nil
+		}); err != nil {
+			t.Fatalf("timed out waiting for the item to be requeued, queue length: %d", controller.podNetworkKindQueue.Len())
 		}
 	})
 
