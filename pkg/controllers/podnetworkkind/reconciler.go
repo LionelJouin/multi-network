@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"k8s.io/apimachinery/pkg/types"
+	"strings"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -34,13 +36,20 @@ import (
 	v1alpha1networkkindlisters "sigs.k8s.io/multi-network-api/pkg/client/listers/apis/v1alpha1"
 )
 
-// PodNetworkKindReconciler reconciles PodNetworkKind resources to ensure their implementation types exist and are ready.
+// PodNetworkKindInUseAnnotation is set on a PodNetworkKind while pod network objects belonging to it
+// exist in the cluster. The deletion of a PodNetworkKind having this annotation is rejected by the
+// ValidatingAdmissionPolicy deployed with the controller.
+const PodNetworkKindInUseAnnotation = "multinetwork.networking.x-k8s.io/in-use"
+
+// PodNetworkKindReconciler reconciles PodNetworkKind resources to ensure their implementation types exist and are ready,
+// and marks them as in use while pod network objects belonging to them exist.
 type PodNetworkKindReconciler struct {
 	customResourceDefinitionIndexer cache.Indexer
 	podNetworkKindIndexer           cache.Indexer
 	podNetworkKindLister            v1alpha1networkkindlisters.PodNetworkKindLister
 	podNetworkKindClient            v1alpha1client.PodNetworkKindInterface
 	clientset                       clientset.Interface
+	podNetworkWatcher               *PodNetworkWatcher
 }
 
 // NewPodNetworkKindReconciler creates a new PodNetworkKindReconciler.
@@ -50,6 +59,7 @@ func NewPodNetworkKindReconciler(
 	podNetworkKindLister v1alpha1networkkindlisters.PodNetworkKindLister,
 	podNetworkKindClient v1alpha1client.PodNetworkKindInterface,
 	clientset clientset.Interface,
+	podNetworkWatcher *PodNetworkWatcher,
 ) *PodNetworkKindReconciler {
 	return &PodNetworkKindReconciler{
 		customResourceDefinitionIndexer: customResourceDefinitionIndexer,
@@ -57,14 +67,21 @@ func NewPodNetworkKindReconciler(
 		podNetworkKindLister:            podNetworkKindLister,
 		podNetworkKindClient:            podNetworkKindClient,
 		clientset:                       clientset,
+		podNetworkWatcher:               podNetworkWatcher,
 	}
 }
 
-// Reconcile evaluates the specified PodNetworkKind and updates its ImplementationTypeReady condition.
+// Reconcile manages the in-use annotation of the specified PodNetworkKind and updates its
+// ImplementationTypeReady condition.
 func (pnkr *PodNetworkKindReconciler) Reconcile(ctx context.Context, podNetworkKindName string) error {
 	pnk, err := pnkr.podNetworkKindLister.Get(podNetworkKindName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			// The pod network objects of a GroupKind are no longer watched once no PodNetworkKind references it.
+			pnkr.podNetworkWatcher.StopFunc(func(groupKind schema.GroupKind) bool {
+				objs, err := pnkr.podNetworkKindIndexer.ByIndex(implementationTypePodNetworkKindIndex, groupKind.String())
+				return err == nil && len(objs) == 0
+			})
 			return nil
 		}
 		return fmt.Errorf("failed to get PodNetworkKind: %w", err)
@@ -75,9 +92,18 @@ func (pnkr *PodNetworkKindReconciler) Reconcile(ctx context.Context, podNetworkK
 	group := podNetworkKind.Spec.ImplementationType.Group
 	kind := podNetworkKind.Spec.ImplementationType.Kind
 
-	plural, found, err := pnkr.findResourceType(group, kind)
+	gvr, found, err := pnkr.findResourceType(group, kind)
 	if err != nil {
 		return fmt.Errorf("failed to find resource type: %w", err)
+	}
+
+	updated, err := pnkr.reconcileInUseAnnotation(ctx, podNetworkKind, gvr, found)
+	if err != nil {
+		return fmt.Errorf("failed to reconcile in-use annotation: %w", err)
+	}
+	if updated {
+		// The update triggers a new reconciliation which handles the status.
+		return nil
 	}
 
 	conflict, err := pnkr.hasTypeConflict(podNetworkKind)
@@ -85,7 +111,7 @@ func (pnkr *PodNetworkKindReconciler) Reconcile(ctx context.Context, podNetworkK
 		return fmt.Errorf("failed to check for type conflict: %w", err)
 	}
 
-	if pnkr.setImplementationTypeReadyCondition(podNetworkKind, group, plural, found, conflict) {
+	if pnkr.setImplementationTypeReadyCondition(podNetworkKind, found, conflict) {
 		_, err := pnkr.podNetworkKindClient.UpdateStatus(ctx, podNetworkKind, metav1.UpdateOptions{})
 		if err != nil {
 			return fmt.Errorf("failed to update PodNetworkKind status: %w", err)
@@ -95,29 +121,95 @@ func (pnkr *PodNetworkKindReconciler) Reconcile(ctx context.Context, podNetworkK
 	return nil
 }
 
-// findResourceType returns the plural resource name for a group and kind.
+// reconcileInUseAnnotation watches the pod network objects of the resource type and sets the in-use annotation
+// on the PodNetworkKind if at least one exists, or removes it otherwise. It returns true if the PodNetworkKind
+// has been updated.
+func (pnkr *PodNetworkKindReconciler) reconcileInUseAnnotation(
+	ctx context.Context,
+	podNetworkKind *v1alpha1.PodNetworkKind,
+	gvr schema.GroupVersionResource,
+	found bool,
+) (bool, error) {
+	groupKind := schema.GroupKind{
+		Group: podNetworkKind.Spec.ImplementationType.Group,
+		Kind:  podNetworkKind.Spec.ImplementationType.Kind,
+	}
+	_, annotated := podNetworkKind.Annotations[PodNetworkKindInUseAnnotation]
+
+	inUse := false
+	switch {
+	case !found:
+		// No pod network object can exist if the resource type itself does not exist.
+		pnkr.podNetworkWatcher.Stop(groupKind)
+	case gvr.Version == "":
+		// Pod network objects cannot be watched without a served version, the annotation is left untouched.
+		pnkr.podNetworkWatcher.Stop(groupKind)
+		return false, nil
+	default:
+		if err := pnkr.podNetworkWatcher.Watch(groupKind, gvr); err != nil {
+			return false, fmt.Errorf("failed to watch pod networks: %w", err)
+		}
+
+		exist, err := pnkr.podNetworkWatcher.Exist(ctx, groupKind)
+		if errors.Is(err, errPodNetworksNotSynced) && !annotated {
+			// The PodNetworkKind is reconciled again when the watch reports an existing pod network object.
+			return false, nil
+		}
+		if err != nil {
+			// The annotation is left untouched until the existence of pod network objects is known.
+			return false, fmt.Errorf("failed to check for existing pod networks: %w", err)
+		}
+		inUse = exist
+	}
+
+	if inUse == annotated {
+		return false, nil
+	}
+
+	// A patch is used so that only the annotation is modified, whatever the version of the PodNetworkKind.
+	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:null}}}`, PodNetworkKindInUseAnnotation)
+	if inUse {
+		patch = fmt.Sprintf(`{"metadata":{"annotations":{%q:"true"}}}`, PodNetworkKindInUseAnnotation)
+	}
+
+	_, err := pnkr.podNetworkKindClient.Patch(ctx, podNetworkKind.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+	if err != nil {
+		return false, fmt.Errorf("failed to patch PodNetworkKind: %w", err)
+	}
+
+	return true, nil
+}
+
+// findResourceType returns the resource (with a served version) for a group and kind.
 // It checks CRDs first, then falls back to discovery for built-in resources.
-func (pnkr *PodNetworkKindReconciler) findResourceType(group, kind string) (string, bool, error) {
+func (pnkr *PodNetworkKindReconciler) findResourceType(group, kind string) (schema.GroupVersionResource, bool, error) {
 	objs, err := pnkr.customResourceDefinitionIndexer.ByIndex(
 		groupKindCustomResourceDefinitionIndex,
 		schema.GroupKind{Group: group, Kind: kind}.String(),
 	)
 	if err != nil {
-		return "", false, fmt.Errorf("failed to get CustomResourceDefinition: %w", err)
+		return schema.GroupVersionResource{}, false, fmt.Errorf("failed to get CustomResourceDefinition: %w", err)
 	}
 
 	// In Kubernetes, apiextensions-apiserver enforces Group/Kind uniqueness across CRDs,
 	// so more than one CRD matching the same GroupKind should be impossible in practice.
 	if len(objs) > 1 {
-		return "", false, fmt.Errorf("multiple CustomResourceDefinitions found for GroupKind %s/%s", group, kind)
+		return schema.GroupVersionResource{}, false, fmt.Errorf("multiple CustomResourceDefinitions found for GroupKind %s/%s", group, kind)
 	}
 
 	if len(objs) == 1 {
 		crd, ok := objs[0].(*apiextensionsv1.CustomResourceDefinition)
 		if !ok {
-			return "", false, fmt.Errorf("unexpected type for CustomResourceDefinition: %T", objs[0])
+			return schema.GroupVersionResource{}, false, fmt.Errorf("unexpected type for CustomResourceDefinition: %T", objs[0])
 		}
-		return crd.Spec.Names.Plural, true, nil
+		gvr := schema.GroupVersionResource{Group: group, Resource: crd.Spec.Names.Plural}
+		for _, version := range crd.Spec.Versions {
+			if version.Served {
+				gvr.Version = version.Name
+				break
+			}
+		}
+		return gvr, true, nil
 	}
 
 	// Fall back to discovery for built-in resources as CRDs were not found.
@@ -125,13 +217,13 @@ func (pnkr *PodNetworkKindReconciler) findResourceType(group, kind string) (stri
 		_, resourceLists, err := pnkr.clientset.Discovery().ServerGroupsAndResources()
 		if err != nil {
 			if !discovery.IsGroupDiscoveryFailedError(err) {
-				return "", false, fmt.Errorf("failed to discover server resources: %w", err)
+				return schema.GroupVersionResource{}, false, fmt.Errorf("failed to discover server resources: %w", err)
 			}
 			var discoveryErr *discovery.ErrGroupDiscoveryFailed
 			if errors.As(err, &discoveryErr) {
 				for gv, groupErr := range discoveryErr.Groups {
 					if gv.Group == group {
-						return "", false, fmt.Errorf("failed to discover resources for group %q: %w", group, groupErr)
+						return schema.GroupVersionResource{}, false, fmt.Errorf("failed to discover resources for group %q: %w", group, groupErr)
 					}
 				}
 			}
@@ -145,17 +237,18 @@ func (pnkr *PodNetworkKindReconciler) findResourceType(group, kind string) (stri
 				continue
 			}
 			for _, r := range rl.APIResources {
-				if r.Kind == kind {
-					return r.Name, true, nil
+				// Subresources (e.g. pods/status) share the kind of their parent resource.
+				if r.Kind == kind && !strings.Contains(r.Name, "/") {
+					return gv.WithResource(r.Name), true, nil
 				}
 			}
 		}
 	}
 
-	return "", false, nil
+	return schema.GroupVersionResource{}, false, nil
 }
 
-func (pnkr *PodNetworkKindReconciler) setImplementationTypeReadyCondition(podNetworkKind *v1alpha1.PodNetworkKind, group, plural string, found, conflict bool) bool {
+func (pnkr *PodNetworkKindReconciler) setImplementationTypeReadyCondition(podNetworkKind *v1alpha1.PodNetworkKind, found, conflict bool) bool {
 	status := metav1.ConditionTrue
 	reason := v1alpha1.PodNetworkKindReasonCompliant
 	message := ""

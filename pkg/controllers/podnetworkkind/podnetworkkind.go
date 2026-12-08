@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -56,6 +57,8 @@ type PodNetworkKindController struct {
 	podNetworkKindQueue workqueue.TypedRateLimitingInterface[string]
 
 	podNetworkKindReconciler reconciler
+
+	podNetworkWatcher *PodNetworkWatcher
 }
 
 // NewPodNetworkKindController creates a new PodNetworkKindController and sets up event handlers.
@@ -64,6 +67,7 @@ func NewPodNetworkKindController(
 	customResourceDefinitionInformer v1apiextensionsinformers.CustomResourceDefinitionInformer,
 	networkKindClient v1alpha1client.PodNetworkKindInterface,
 	client clientset.Interface,
+	metadataClient metadata.Interface,
 ) (*PodNetworkKindController, error) {
 
 	nkc := &PodNetworkKindController{
@@ -87,12 +91,18 @@ func NewPodNetworkKindController(
 		return nil, fmt.Errorf("failed to add indexers for PodNetworkKind: %w", err)
 	}
 
+	// The creation or deletion of a pod network object may change the in-use state of the PodNetworkKind it belongs to.
+	nkc.podNetworkWatcher = NewPodNetworkWatcher(metadataClient, func(groupKind schema.GroupKind) {
+		nkc.enqueuePodNetworkKindsForGroupKind(groupKind.Group, groupKind.Kind)
+	})
+
 	nkc.podNetworkKindReconciler = NewPodNetworkKindReconciler(
 		customResourceDefinitionInformer.Informer().GetIndexer(),
 		nkc.podNetworkKindIndexer,
 		nkc.podNetworkKindLister,
 		networkKindClient,
 		client,
+		nkc.podNetworkWatcher,
 	)
 
 	if _, err := podNetworkKindInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -200,6 +210,7 @@ func (pnkc *PodNetworkKindController) Run(ctx context.Context, workers int) erro
 		klog.FromContext(ctx).Info("Shutting down network kind controller")
 		pnkc.podNetworkKindQueue.ShutDown()
 		wg.Wait()
+		pnkc.podNetworkWatcher.StopAll()
 	}()
 
 	for i := 0; i < workers; i++ {
