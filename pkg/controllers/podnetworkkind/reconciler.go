@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,22 +30,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 	clientset "k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/multi-network-api/apis/v1alpha1"
 	v1alpha1client "sigs.k8s.io/multi-network-api/pkg/client/clientset/versioned/typed/apis/v1alpha1"
 	v1alpha1networkkindlisters "sigs.k8s.io/multi-network-api/pkg/client/listers/apis/v1alpha1"
 )
 
-const (
-	// PodNetworkKindFinalizer is attached to a PodNetworkKind to prevent deletion
-	// while pod network objects belonging to it still exist in the cluster.
-	PodNetworkKindFinalizer = "multinetwork.networking.x-k8s.io/pod-network-kind-protection"
-
-	// podNetworkCheckInterval is the interval at which the existence of pod network
-	// objects is re-checked while the deletion of a PodNetworkKind is blocked.
-	podNetworkCheckInterval = 10 * time.Second
-)
+// PodNetworkKindFinalizer is attached to a PodNetworkKind to prevent deletion
+// while pod network objects belonging to it still exist in the cluster.
+const PodNetworkKindFinalizer = "multinetwork.networking.x-k8s.io/pod-network-kind-protection"
 
 // PodNetworkKindReconciler reconciles PodNetworkKind resources to ensure their implementation types exist and are ready,
 // and protects them from deletion while pod network objects belonging to them exist.
@@ -56,7 +48,7 @@ type PodNetworkKindReconciler struct {
 	podNetworkKindLister            v1alpha1networkkindlisters.PodNetworkKindLister
 	podNetworkKindClient            v1alpha1client.PodNetworkKindInterface
 	clientset                       clientset.Interface
-	metadataClient                  metadata.Interface
+	podNetworkWatcher               *PodNetworkWatcher
 }
 
 // NewPodNetworkKindReconciler creates a new PodNetworkKindReconciler.
@@ -66,7 +58,7 @@ func NewPodNetworkKindReconciler(
 	podNetworkKindLister v1alpha1networkkindlisters.PodNetworkKindLister,
 	podNetworkKindClient v1alpha1client.PodNetworkKindInterface,
 	clientset clientset.Interface,
-	metadataClient metadata.Interface,
+	podNetworkWatcher *PodNetworkWatcher,
 ) *PodNetworkKindReconciler {
 	return &PodNetworkKindReconciler{
 		customResourceDefinitionIndexer: customResourceDefinitionIndexer,
@@ -74,20 +66,24 @@ func NewPodNetworkKindReconciler(
 		podNetworkKindLister:            podNetworkKindLister,
 		podNetworkKindClient:            podNetworkKindClient,
 		clientset:                       clientset,
-		metadataClient:                  metadataClient,
+		podNetworkWatcher:               podNetworkWatcher,
 	}
 }
 
 // Reconcile manages the deletion protection finalizer of the specified PodNetworkKind and updates its
-// ImplementationTypeReady condition. A non-zero duration is returned when the PodNetworkKind must be
-// reconciled again after that duration.
-func (pnkr *PodNetworkKindReconciler) Reconcile(ctx context.Context, podNetworkKindName string) (time.Duration, error) {
+// ImplementationTypeReady condition.
+func (pnkr *PodNetworkKindReconciler) Reconcile(ctx context.Context, podNetworkKindName string) error {
 	pnk, err := pnkr.podNetworkKindLister.Get(podNetworkKindName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return 0, nil
+			// The pod network objects of a GroupKind are no longer watched once no PodNetworkKind references it.
+			pnkr.podNetworkWatcher.StopFunc(func(groupKind schema.GroupKind) bool {
+				objs, err := pnkr.podNetworkKindIndexer.ByIndex(implementationTypePodNetworkKindIndex, groupKind.String())
+				return err == nil && len(objs) == 0
+			})
+			return nil
 		}
-		return 0, fmt.Errorf("failed to get PodNetworkKind: %w", err)
+		return fmt.Errorf("failed to get PodNetworkKind: %w", err)
 	}
 
 	podNetworkKind := pnk.DeepCopy()
@@ -100,10 +96,10 @@ func (pnkr *PodNetworkKindReconciler) Reconcile(ctx context.Context, podNetworkK
 		podNetworkKind.Finalizers = append(podNetworkKind.Finalizers, PodNetworkKindFinalizer)
 		_, err = pnkr.podNetworkKindClient.Update(ctx, podNetworkKind, metav1.UpdateOptions{})
 		if err != nil {
-			return 0, fmt.Errorf("failed to add finalizer to PodNetworkKind: %w", err)
+			return fmt.Errorf("failed to add finalizer to PodNetworkKind: %w", err)
 		}
 		// The update triggers a new reconciliation which handles the status.
-		return 0, nil
+		return nil
 	}
 
 	group := podNetworkKind.Spec.ImplementationType.Group
@@ -111,15 +107,23 @@ func (pnkr *PodNetworkKindReconciler) Reconcile(ctx context.Context, podNetworkK
 
 	gvr, found, err := pnkr.findResourceType(group, kind)
 	if err != nil {
-		return 0, fmt.Errorf("failed to find resource type: %w", err)
+		return fmt.Errorf("failed to find resource type: %w", err)
 	}
 
-	var requeueAfter time.Duration
+	// Pod network objects are watched so the deletion of the last one unblocks the deletion of the PodNetworkKind.
+	groupKind := schema.GroupKind{Group: group, Kind: kind}
+	if found && gvr.Version != "" {
+		if err := pnkr.podNetworkWatcher.Watch(groupKind, gvr); err != nil {
+			return fmt.Errorf("failed to watch pod networks: %w", err)
+		}
+	} else {
+		pnkr.podNetworkWatcher.Stop(groupKind)
+	}
 
 	if deleting && hasFinalizer {
-		exist, err := pnkr.podNetworksExist(ctx, gvr, found)
+		exist, err := pnkr.podNetworksExist(ctx, groupKind, gvr, found)
 		if err != nil {
-			return 0, fmt.Errorf("failed to check for existing pod networks: %w", err)
+			return fmt.Errorf("failed to check for existing pod networks: %w", err)
 		}
 		if !exist {
 			podNetworkKind.Finalizers = slices.DeleteFunc(podNetworkKind.Finalizers, func(f string) bool {
@@ -127,32 +131,31 @@ func (pnkr *PodNetworkKindReconciler) Reconcile(ctx context.Context, podNetworkK
 			})
 			_, err = pnkr.podNetworkKindClient.Update(ctx, podNetworkKind, metav1.UpdateOptions{})
 			if err != nil {
-				return 0, fmt.Errorf("failed to remove finalizer from PodNetworkKind: %w", err)
+				return fmt.Errorf("failed to remove finalizer from PodNetworkKind: %w", err)
 			}
-			return 0, nil
+			return nil
 		}
-		// Deletion is blocked, check again later as pod network objects are not watched.
-		requeueAfter = podNetworkCheckInterval
+		// Deletion is blocked until the last pod network object is deleted.
 	}
 
 	conflict, err := pnkr.hasTypeConflict(podNetworkKind)
 	if err != nil {
-		return 0, fmt.Errorf("failed to check for type conflict: %w", err)
+		return fmt.Errorf("failed to check for type conflict: %w", err)
 	}
 
 	if pnkr.setImplementationTypeReadyCondition(podNetworkKind, found, conflict) {
 		_, err := pnkr.podNetworkKindClient.UpdateStatus(ctx, podNetworkKind, metav1.UpdateOptions{})
 		if err != nil {
-			return 0, fmt.Errorf("failed to update PodNetworkKind status: %w", err)
+			return fmt.Errorf("failed to update PodNetworkKind status: %w", err)
 		}
 	}
 
-	return requeueAfter, nil
+	return nil
 }
 
-// podNetworksExist returns true if at least one object of the resource type exists in the cluster.
+// podNetworksExist returns true if at least one pod network object of the GroupKind exists in the cluster.
 // No object can exist if the resource type itself does not exist.
-func (pnkr *PodNetworkKindReconciler) podNetworksExist(ctx context.Context, gvr schema.GroupVersionResource, found bool) (bool, error) {
+func (pnkr *PodNetworkKindReconciler) podNetworksExist(ctx context.Context, groupKind schema.GroupKind, gvr schema.GroupVersionResource, found bool) (bool, error) {
 	if !found {
 		return false, nil
 	}
@@ -161,12 +164,7 @@ func (pnkr *PodNetworkKindReconciler) podNetworksExist(ctx context.Context, gvr 
 		return false, fmt.Errorf("no served version for resource type %s", gvr.GroupResource())
 	}
 
-	list, err := pnkr.metadataClient.Resource(gvr).List(ctx, metav1.ListOptions{Limit: 1})
-	if err != nil {
-		return false, fmt.Errorf("failed to list %s: %w", gvr.GroupResource(), err)
-	}
-
-	return len(list.Items) > 0, nil
+	return pnkr.podNetworkWatcher.Exist(ctx, groupKind)
 }
 
 // findResourceType returns the resource (with a served version) for a group and kind.

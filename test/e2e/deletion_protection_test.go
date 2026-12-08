@@ -135,7 +135,7 @@ var _ = Describe("PodNetworkKind Deletion Protection", func() {
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(pnk.DeletionTimestamp).NotTo(BeNil())
 			g.Expect(pnk.Finalizers).To(ContainElement(podNetworkKindFinalizer))
-		}).WithContext(ctx).WithTimeout(15 * time.Second).WithPolling(Polling).Should(Succeed())
+		}).WithContext(ctx).WithTimeout(10 * time.Second).WithPolling(Polling).Should(Succeed())
 
 		By("deleting the pod network object")
 		err = podNetworks.Delete(ctx, podNetworkName, metav1.DeleteOptions{})

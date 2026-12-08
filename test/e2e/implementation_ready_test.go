@@ -210,9 +210,9 @@ func buildCRD(name, group, kind, plural string) *apiextensionsv1.CustomResourceD
 	}
 }
 
-// grantControllerListAccess allows the multi-network controller to list the objects of a resource type,
+// grantControllerWatchAccess allows the multi-network controller to list and watch the objects of a resource type,
 // as required by the deletion protection of the PodNetworkKind referencing it.
-func grantControllerListAccess(ctx context.Context, group, plural string) {
+func grantControllerWatchAccess(ctx context.Context, group, plural string) {
 	name := "e2e-multi-network-controller-" + plural
 
 	_, err := kubeClient.RbacV1().ClusterRoles().Create(ctx, &rbacv1.ClusterRole{
@@ -220,7 +220,7 @@ func grantControllerListAccess(ctx context.Context, group, plural string) {
 		Rules: []rbacv1.PolicyRule{{
 			APIGroups: []string{group},
 			Resources: []string{plural},
-			Verbs:     []string{"list"},
+			Verbs:     []string{"list", "watch"},
 		}},
 	}, metav1.CreateOptions{})
 	Expect(err).NotTo(HaveOccurred(), "failed to create ClusterRole")
@@ -248,7 +248,7 @@ func grantControllerListAccess(ctx context.Context, group, plural string) {
 }
 
 func createCRD(ctx context.Context, name, group, kind, plural string) *apiextensionsv1.CustomResourceDefinition {
-	grantControllerListAccess(ctx, group, plural)
+	grantControllerWatchAccess(ctx, group, plural)
 
 	crd := buildCRD(name, group, kind, plural)
 	created, err := apiextensionsClient.ApiextensionsV1().CustomResourceDefinitions().Create(ctx, crd, metav1.CreateOptions{})

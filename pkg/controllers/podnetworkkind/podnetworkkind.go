@@ -43,7 +43,7 @@ const (
 )
 
 type reconciler interface {
-	Reconcile(ctx context.Context, podNetworkKindName string) (time.Duration, error)
+	Reconcile(ctx context.Context, podNetworkKindName string) error
 }
 
 // PodNetworkKindController manages the reconciliation of PodNetworkKind resources.
@@ -57,6 +57,8 @@ type PodNetworkKindController struct {
 	podNetworkKindQueue workqueue.TypedRateLimitingInterface[string]
 
 	podNetworkKindReconciler reconciler
+
+	podNetworkWatcher *PodNetworkWatcher
 }
 
 // NewPodNetworkKindController creates a new PodNetworkKindController and sets up event handlers.
@@ -89,13 +91,18 @@ func NewPodNetworkKindController(
 		return nil, fmt.Errorf("failed to add indexers for PodNetworkKind: %w", err)
 	}
 
+	// The deletion of a pod network object may unblock the deletion of the PodNetworkKind it belongs to.
+	nkc.podNetworkWatcher = NewPodNetworkWatcher(metadataClient, func(groupKind schema.GroupKind) {
+		nkc.enqueuePodNetworkKindsForGroupKind(groupKind.Group, groupKind.Kind)
+	})
+
 	nkc.podNetworkKindReconciler = NewPodNetworkKindReconciler(
 		customResourceDefinitionInformer.Informer().GetIndexer(),
 		nkc.podNetworkKindIndexer,
 		nkc.podNetworkKindLister,
 		networkKindClient,
 		client,
-		metadataClient,
+		nkc.podNetworkWatcher,
 	)
 
 	if _, err := podNetworkKindInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -203,6 +210,7 @@ func (pnkc *PodNetworkKindController) Run(ctx context.Context, workers int) erro
 		klog.FromContext(ctx).Info("Shutting down network kind controller")
 		pnkc.podNetworkKindQueue.ShutDown()
 		wg.Wait()
+		pnkc.podNetworkWatcher.StopAll()
 	}()
 
 	for i := 0; i < workers; i++ {
@@ -228,12 +236,9 @@ func (pnkc *PodNetworkKindController) processNextWorkItem(ctx context.Context) b
 	}
 	defer pnkc.podNetworkKindQueue.Done(key)
 
-	requeueAfter, err := pnkc.podNetworkKindReconciler.Reconcile(ctx, key)
+	err := pnkc.podNetworkKindReconciler.Reconcile(ctx, key)
 	if err == nil {
 		pnkc.podNetworkKindQueue.Forget(key)
-		if requeueAfter > 0 {
-			pnkc.podNetworkKindQueue.AddAfter(key, requeueAfter)
-		}
 		return true
 	}
 
